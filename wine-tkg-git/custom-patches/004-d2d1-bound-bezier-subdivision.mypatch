@@ -1,0 +1,82 @@
+--- a/dlls/d2d1/geometry.c
++++ b/dlls/d2d1/geometry.c
+@@ -3602,8 +3602,25 @@
+     size_t figure_idx;
+     size_t vertex_idx;
+     size_t next;
++    unsigned int depth;
+ };
+ 
++/* Subdividing a pair of overlapping control triangles separates them only if
++ * the curves themselves do not cross. If they do, the triangles keep
++ * overlapping at every subdivision level, and the loop below only terminates
++ * once the control points become collinear in float precision -- at a
++ * subdivision depth of about 25 for typical coordinates. Each split adds a
++ * segment that is then tested against all earlier ones, so that tail is what
++ * makes complex paths explode. Cut it off well before: at depth 8 a segment
++ * covers 1/256 of the original curve. */
++#define D2D_BEZIER_MAX_SPLIT_DEPTH 8
++
++/* Hard ceiling on the total number of segments. Subdividing can cascade:
++ * every split adds a segment that is then tested against all earlier ones.
++ * Without a ceiling a sufficiently degenerate path exhausts memory. */
++#define D2D_BEZIER_MAX_SEGMENT_FACTOR 16
++#define D2D_BEZIER_MIN_SEGMENT_BUDGET 4096
++
+ #define D2D_BEZIER_LIST_END (~(size_t)0)
+ 
+ struct d2d_bezier_list
+@@ -3638,6 +3655,7 @@
+         list->nodes[list->count].figure_idx = idx.figure_idx;
+         list->nodes[list->count].vertex_idx = idx.vertex_idx;
+         list->nodes[list->count].next = list->count + 1;
++        list->nodes[list->count].depth = 0;
+         ++list->count;
+     } while (d2d_geometry_get_next_bezier_segment_idx(geometry, &idx));
+ 
+@@ -3669,6 +3687,8 @@
+     split->figure_idx = node->figure_idx;
+     split->vertex_idx = node->vertex_idx;
+     split->next = node->next;
++    split->depth = node->depth + 1;
++    node->depth = node->depth + 1;
+ 
+     node->p[1] = q[0];
+     node->p[2] = q[2];
+@@ -3785,7 +3805,7 @@
+ {
+     struct d2d_segment_idx idx_p;
+     struct d2d_bezier_list list;
+-    size_t p_idx, q_idx;
++    size_t p_idx, q_idx, start_count, budget;
+     struct d2d_curve_vertex *b;
+     const D2D1_POINT_2F *p[3];
+     struct d2d_figure *figure;
+@@ -3802,6 +3822,10 @@
+      * needed after splitting q disappear. */
+     if (!d2d_bezier_list_build(&list, geometry))
+         return E_OUTOFMEMORY;
++    start_count = list.count;
++    budget = start_count * D2D_BEZIER_MAX_SEGMENT_FACTOR;
++    if (budget < D2D_BEZIER_MIN_SEGMENT_BUDGET)
++        budget = D2D_BEZIER_MIN_SEGMENT_BUDGET;
+ 
+     for (p_idx = list.count ? 0 : D2D_BEZIER_LIST_END; p_idx != D2D_BEZIER_LIST_END;
+             p_idx = list.nodes[p_idx].next)
+@@ -3810,6 +3834,16 @@
+         {
+             while (d2d_check_bezier_overlap(list.nodes[p_idx].p, list.nodes[q_idx].p))
+             {
++                if (list.count >= budget)
++                {
++                    WARN("Segment budget exhausted, leaving control triangles overlapping.\n");
++                    break;
++                }
++
++                if (list.nodes[p_idx].depth >= D2D_BEZIER_MAX_SPLIT_DEPTH
++                        || list.nodes[q_idx].depth >= D2D_BEZIER_MAX_SPLIT_DEPTH)
++                    break;
++
+                 if (fabsf(d2d_bezier_ccw(list.nodes[q_idx].p)) > fabsf(d2d_bezier_ccw(list.nodes[p_idx].p)))
+                 {
+                     if (!d2d_bezier_list_split(&list, q_idx))

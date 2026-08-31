@@ -1,0 +1,326 @@
+--- a/dlls/d2d1/geometry.c
++++ b/dlls/d2d1/geometry.c
+@@ -3508,24 +3508,20 @@
+     return d2d_geometry_get_bezier_segment_idx(geometry, idx, TRUE);
+ }
+ 
+-static BOOL d2d_geometry_check_bezier_overlap(struct d2d_geometry *geometry,
+-        const struct d2d_segment_idx *idx_p, const struct d2d_segment_idx *idx_q)
++static BOOL d2d_check_bezier_overlap(const D2D1_POINT_2F *pa, const D2D1_POINT_2F *pb)
+ {
+     const D2D1_POINT_2F *a[3], *b[3], *p[2], *q;
+-    const struct d2d_figure *figure;
+     D2D1_POINT_2F v_q[3], v_p, v_qp;
+     unsigned int i, j, score;
+     float det, t;
+ 
+-    figure = &geometry->u.path.figures[idx_p->figure_idx];
+-    a[0] = &figure->vertices[idx_p->vertex_idx];
+-    a[1] = &figure->bezier_controls[idx_p->control_idx];
+-    a[2] = &figure->vertices[idx_p->vertex_idx + 1];
+-
+-    figure = &geometry->u.path.figures[idx_q->figure_idx];
+-    b[0] = &figure->vertices[idx_q->vertex_idx];
+-    b[1] = &figure->bezier_controls[idx_q->control_idx];
+-    b[2] = &figure->vertices[idx_q->vertex_idx + 1];
++    a[0] = &pa[0];
++    a[1] = &pa[1];
++    a[2] = &pa[2];
++
++    b[0] = &pb[0];
++    b[1] = &pb[1];
++    b[2] = &pb[2];
+ 
+     if (d2d_point_ccw(a[0], a[1], a[2]) == 0.0f || d2d_point_ccw(b[0], b[1], b[2]) == 0.0f)
+         return FALSE;
+@@ -3590,45 +3586,206 @@
+     return score & 1;
+ }
+ 
+-static float d2d_geometry_bezier_ccw(struct d2d_geometry *geometry, const struct d2d_segment_idx *idx)
++static float d2d_bezier_ccw(const D2D1_POINT_2F *p)
++{
++    return d2d_point_ccw(&p[0], &p[1], &p[2]);
++}
++
++/* Bezier segments as a linked list, used while splitting overlapping control
++ * triangles. Splitting a segment inserts a node instead of shifting the
++ * figure's vertex and control arrays, which is what made this phase scale
++ * quadratically with the figure's vertex count. The figure arrays are rebuilt
++ * from the list in a single pass once the splitting is done. */
++struct d2d_bezier_node
++{
++    D2D1_POINT_2F p[3];
++    size_t figure_idx;
++    size_t vertex_idx;
++    size_t next;
++};
++
++#define D2D_BEZIER_LIST_END (~(size_t)0)
++
++struct d2d_bezier_list
++{
++    struct d2d_bezier_node *nodes;
++    size_t size;
++    size_t count;
++};
++
++static BOOL d2d_bezier_list_build(struct d2d_bezier_list *list, struct d2d_geometry *geometry)
+ {
+-    const struct d2d_figure *figure = &geometry->u.path.figures[idx->figure_idx];
+-    size_t next = idx->vertex_idx + 1;
++    const struct d2d_figure *figure;
++    struct d2d_segment_idx idx;
++
++    memset(list, 0, sizeof(*list));
++
++    if (!d2d_geometry_get_first_bezier_segment_idx(geometry, &idx))
++        return TRUE;
++
++    do
++    {
++        if (!d2d_array_reserve((void **)&list->nodes, &list->size, list->count + 1, sizeof(*list->nodes)))
++        {
++            ERR("Failed to grow bezier list.\n");
++            return FALSE;
++        }
+ 
+-    return d2d_point_ccw(&figure->vertices[idx->vertex_idx],
+-            &figure->bezier_controls[idx->control_idx], &figure->vertices[next]);
++        figure = &geometry->u.path.figures[idx.figure_idx];
++        list->nodes[list->count].p[0] = figure->vertices[idx.vertex_idx];
++        list->nodes[list->count].p[1] = figure->bezier_controls[idx.control_idx];
++        list->nodes[list->count].p[2] = figure->vertices[idx.vertex_idx + 1];
++        list->nodes[list->count].figure_idx = idx.figure_idx;
++        list->nodes[list->count].vertex_idx = idx.vertex_idx;
++        list->nodes[list->count].next = list->count + 1;
++        ++list->count;
++    } while (d2d_geometry_get_next_bezier_segment_idx(geometry, &idx));
++
++    list->nodes[list->count - 1].next = D2D_BEZIER_LIST_END;
++
++    return TRUE;
+ }
+ 
+-static BOOL d2d_geometry_split_bezier(struct d2d_geometry *geometry, const struct d2d_segment_idx *idx)
++static BOOL d2d_bezier_list_split(struct d2d_bezier_list *list, size_t idx)
+ {
+-    const D2D1_POINT_2F *p[3];
+-    struct d2d_figure *figure;
++    struct d2d_bezier_node *node, *split;
+     D2D1_POINT_2F q[3];
+-    size_t next;
+ 
+-    figure = &geometry->u.path.figures[idx->figure_idx];
+-    p[0] = &figure->vertices[idx->vertex_idx];
+-    p[1] = &figure->bezier_controls[idx->control_idx];
+-    next = idx->vertex_idx + 1;
+-    p[2] = &figure->vertices[next];
++    if (!d2d_array_reserve((void **)&list->nodes, &list->size, list->count + 1, sizeof(*list->nodes)))
++    {
++        ERR("Failed to grow bezier list.\n");
++        return FALSE;
++    }
+ 
+-    d2d_point_lerp(&q[0], p[0], p[1], 0.5f);
+-    d2d_point_lerp(&q[1], p[1], p[2], 0.5f);
++    node = &list->nodes[idx];
++    d2d_point_lerp(&q[0], &node->p[0], &node->p[1], 0.5f);
++    d2d_point_lerp(&q[1], &node->p[1], &node->p[2], 0.5f);
+     d2d_point_lerp(&q[2], &q[0], &q[1], 0.5f);
+ 
+-    figure->bezier_controls[idx->control_idx] = q[0];
+-    if (!(d2d_figure_insert_bezier_controls(figure, idx->control_idx + 1, 1, &q[1])))
++    split = &list->nodes[list->count];
++    split->p[0] = q[2];
++    split->p[1] = q[1];
++    split->p[2] = node->p[2];
++    split->figure_idx = node->figure_idx;
++    split->vertex_idx = node->vertex_idx;
++    split->next = node->next;
++
++    node->p[1] = q[0];
++    node->p[2] = q[2];
++    node->next = list->count++;
++
++    return TRUE;
++}
++
++/* Rebuild a figure's vertex, vertex type and control arrays from the split
++ * segments. The nodes of a figure appear in curve order, so this is a single
++ * merge pass. */
++static BOOL d2d_figure_apply_bezier_splits(struct d2d_figure *figure, size_t figure_idx,
++        const struct d2d_bezier_list *list, size_t first, size_t node_count)
++{
++    size_t vertex_count = 0, control_count = 0, i, node;
++    enum d2d_vertex_type *vertex_types;
++    D2D1_POINT_2F *bezier_controls;
++    D2D1_POINT_2F *vertices;
++    size_t vertices_size;
++
++    /* Every node contributes one control point; every node but the last of a
++     * chain also contributes a split vertex. */
++    vertices_size = figure->vertex_count + node_count - figure->bezier_control_count;
++
++    if (!(vertices = malloc(vertices_size * sizeof(*vertices))))
++    {
++        ERR("Failed to allocate vertices array.\n");
++        return FALSE;
++    }
++    if (!(vertex_types = malloc(vertices_size * sizeof(*vertex_types))))
++    {
++        ERR("Failed to allocate vertex types array.\n");
++        free(vertices);
+         return FALSE;
+-    if (!(d2d_figure_insert_vertex(figure, idx->vertex_idx + 1, q[2])))
++    }
++    if (!(bezier_controls = malloc(node_count * sizeof(*bezier_controls))))
++    {
++        ERR("Failed to allocate bezier controls array.\n");
++        free(vertex_types);
++        free(vertices);
+         return FALSE;
+-    figure->vertex_types[idx->vertex_idx + 1] = D2D_VERTEX_TYPE_SPLIT_BEZIER;
++    }
++
++    node = first;
++    for (i = 0; i < figure->vertex_count; ++i)
++    {
++        vertices[vertex_count] = figure->vertices[i];
++        vertex_types[vertex_count++] = figure->vertex_types[i];
++
++        if (!d2d_vertex_type_is_bezier(figure->vertex_types[i]))
++            continue;
++
++        /* The chain of segments anchored at this vertex. */
++        while (node != D2D_BEZIER_LIST_END && list->nodes[node].figure_idx == figure_idx
++                && list->nodes[node].vertex_idx == i)
++        {
++            size_t next = list->nodes[node].next;
++
++            bezier_controls[control_count++] = list->nodes[node].p[1];
++
++            if (next != D2D_BEZIER_LIST_END && list->nodes[next].figure_idx == figure_idx
++                    && list->nodes[next].vertex_idx == i)
++            {
++                vertices[vertex_count] = list->nodes[node].p[2];
++                vertex_types[vertex_count++] = D2D_VERTEX_TYPE_SPLIT_BEZIER;
++                d2d_rect_expand(&figure->bounds, &list->nodes[node].p[2]);
++            }
++            node = next;
++        }
++    }
++
++    free(figure->vertices);
++    free(figure->vertex_types);
++    free(figure->bezier_controls);
++
++    figure->vertices = vertices;
++    figure->vertices_size = vertices_size;
++    figure->vertex_types = vertex_types;
++    figure->vertex_types_size = vertices_size;
++    figure->vertex_count = vertex_count;
++    figure->bezier_controls = bezier_controls;
++    figure->bezier_controls_size = node_count;
++    figure->bezier_control_count = control_count;
++
++    return TRUE;
++}
++
++static BOOL d2d_geometry_apply_bezier_splits(struct d2d_geometry *geometry, const struct d2d_bezier_list *list)
++{
++    size_t node, first, count, figure_idx;
++
++    node = list->count ? 0 : D2D_BEZIER_LIST_END;
++    while (node != D2D_BEZIER_LIST_END)
++    {
++        figure_idx = list->nodes[node].figure_idx;
++        first = node;
++        count = 0;
++        while (node != D2D_BEZIER_LIST_END && list->nodes[node].figure_idx == figure_idx)
++        {
++            ++count;
++            node = list->nodes[node].next;
++        }
++
++        if (!d2d_figure_apply_bezier_splits(&geometry->u.path.figures[figure_idx], figure_idx,
++                list, first, count))
++            return FALSE;
++    }
+ 
+     return TRUE;
+ }
+ 
++
+ static HRESULT d2d_geometry_resolve_beziers(struct d2d_geometry *geometry)
+ {
+-    struct d2d_segment_idx idx_p, idx_q;
++    struct d2d_segment_idx idx_p;
++    struct d2d_bezier_list list;
++    size_t p_idx, q_idx;
+     struct d2d_curve_vertex *b;
+     const D2D1_POINT_2F *p[3];
+     struct d2d_figure *figure;
+@@ -3637,34 +3794,47 @@
+     if (!d2d_geometry_get_first_bezier_segment_idx(geometry, &idx_p))
+         return S_OK;
+ 
+-    /* Split overlapping bezier control triangles. */
+-    while (d2d_geometry_get_next_bezier_segment_idx(geometry, &idx_p))
++    /* Split overlapping bezier control triangles. The segments are collected
++     * into a linked list first, so that splitting a segment does not have to
++     * shift the figure's vertex and control arrays. The pair ordering is the
++     * same as the segment enumeration order, so "q before p" is simply a
++     * position in the list, and the index fixups the array based version
++     * needed after splitting q disappear. */
++    if (!d2d_bezier_list_build(&list, geometry))
++        return E_OUTOFMEMORY;
++
++    for (p_idx = list.count ? 0 : D2D_BEZIER_LIST_END; p_idx != D2D_BEZIER_LIST_END;
++            p_idx = list.nodes[p_idx].next)
+     {
+-        d2d_geometry_get_first_bezier_segment_idx(geometry, &idx_q);
+-        while (idx_q.figure_idx < idx_p.figure_idx || idx_q.vertex_idx < idx_p.vertex_idx)
++        for (q_idx = 0; q_idx != p_idx; q_idx = list.nodes[q_idx].next)
+         {
+-            while (d2d_geometry_check_bezier_overlap(geometry, &idx_p, &idx_q))
++            while (d2d_check_bezier_overlap(list.nodes[p_idx].p, list.nodes[q_idx].p))
+             {
+-                if (fabsf(d2d_geometry_bezier_ccw(geometry, &idx_q)) > fabsf(d2d_geometry_bezier_ccw(geometry, &idx_p)))
++                if (fabsf(d2d_bezier_ccw(list.nodes[q_idx].p)) > fabsf(d2d_bezier_ccw(list.nodes[p_idx].p)))
+                 {
+-                    if (!d2d_geometry_split_bezier(geometry, &idx_q))
+-                        return E_OUTOFMEMORY;
+-                    if (idx_p.figure_idx == idx_q.figure_idx)
++                    if (!d2d_bezier_list_split(&list, q_idx))
+                     {
+-                        ++idx_p.vertex_idx;
+-                        ++idx_p.control_idx;
++                        free(list.nodes);
++                        return E_OUTOFMEMORY;
+                     }
+                 }
+-                else
++                else if (!d2d_bezier_list_split(&list, p_idx))
+                 {
+-                    if (!d2d_geometry_split_bezier(geometry, &idx_p))
+-                        return E_OUTOFMEMORY;
++                    free(list.nodes);
++                    return E_OUTOFMEMORY;
+                 }
+             }
+-            d2d_geometry_get_next_bezier_segment_idx(geometry, &idx_q);
+         }
+     }
+ 
++
++    if (!d2d_geometry_apply_bezier_splits(geometry, &list))
++    {
++        free(list.nodes);
++        return E_OUTOFMEMORY;
++    }
++    free(list.nodes);
++
+     for (i = 0; i < geometry->u.path.figure_count; ++i)
+     {
+         if (geometry->u.path.figures[i].flags & D2D_FIGURE_FLAG_HOLLOW)
